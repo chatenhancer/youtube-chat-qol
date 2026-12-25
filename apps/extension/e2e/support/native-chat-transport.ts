@@ -6,7 +6,7 @@
  * continuation stream for fast, repeatable batches. YouTube remains solely
  * responsible for creating, updating, and retaining every renderer element.
  */
-import type { Frame, Page, Request, Route } from '@playwright/test';
+import type { APIResponse, Frame, Page, Request, Route } from '@playwright/test';
 import { randomBytes } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { resumeLiveChat } from './youtube-page';
@@ -17,6 +17,8 @@ import type {
 } from './controlled-chat';
 
 const GET_LIVE_CHAT_PATH = '/youtubei/v1/live_chat/get_live_chat';
+// YouTube gives some sessions one long-lived JSON array of poll responses.
+const STREAM_LIVE_CHAT_PATH = '/youtubei/v1/live_chat/get_live_interactivity';
 const SEND_LIVE_CHAT_PATH = '/youtubei/v1/live_chat/send_message';
 const LOCAL_CONTINUATION_PREFIX = 'ytcq-native-continuation-';
 // YouTube's live_chat_polymer smoothing queue uses the largest recent gap
@@ -25,6 +27,8 @@ const LOCAL_CONTINUATION_PREFIX = 'ytcq-native-continuation-';
 // only the smallest truthy timeout accepted by the client.
 const ACTIVE_CONTINUATION_DELAY_MS = 1;
 const IDLE_CONTINUATION_DELAY_MS = 50;
+// YouTube reopens a finished stream at once instead of waiting like a poll.
+const PASSIVE_STREAM_REOPEN_DELAY_MS = 2_000;
 const DEFAULT_DELIVERY_TIMEOUT_MS = 30_000;
 // YouTube drops part of an unrealistically large action array before extension
 // observers can consume it, and large native render batches create artificial
@@ -43,6 +47,10 @@ type NativeChatTransportMode = 'passive' | 'takeover';
 
 interface NativeChatTransportOptions {
   mode?: NativeChatTransportMode;
+}
+
+export function isLiveChatContinuationPath(pathname: string): boolean {
+  return pathname === GET_LIVE_CHAT_PATH || pathname === STREAM_LIVE_CHAT_PATH;
 }
 
 export function requireNativeChatTransport(
@@ -215,7 +223,7 @@ export class NativeChatTransport implements ControlledChat {
 
   private async handleRoute(route: Route): Promise<void> {
     const pathname = new URL(route.request().url()).pathname;
-    if (pathname === GET_LIVE_CHAT_PATH) {
+    if (isLiveChatContinuationPath(pathname)) {
       if (this.mode === 'passive') {
         await this.handlePassiveContinuation(route);
         return;
@@ -247,7 +255,10 @@ export class NativeChatTransport implements ControlledChat {
     this.acknowledgePendingMessages();
 
     try {
-      const response = await route.fetch();
+      if (isStreamRequest(route.request()) && this.bootstrapResponse) {
+        await this.waitForQueuedMessage(PASSIVE_STREAM_REOPEN_DELAY_MS);
+      }
+      const response = await fetchContinuation(route);
       const body = asJsonObject(await response.json());
       if (body) {
         this.bootstrapResponse = cloneJson(body);
@@ -258,13 +269,13 @@ export class NativeChatTransport implements ControlledChat {
       const messages = this.peekQueuedMessages();
       const continuation = body ? getLiveChatContinuation(body) : null;
       if (messages.length === 0 || !continuation) {
-        await route.fulfill({ response });
+        await fulfillContinuation(route, body, response);
         return;
       }
 
       const actions = Array.isArray(continuation.actions) ? continuation.actions : [];
       continuation.actions = [...actions, ...messages.map((message) => message.action)];
-      await route.fulfill({ response, json: body });
+      await fulfillContinuation(route, body, response);
       this.queuedMessages.splice(0, messages.length);
       this.pendingMessages.push(...messages);
     } catch (error) {
@@ -299,10 +310,7 @@ export class NativeChatTransport implements ControlledChat {
     try {
       const acknowledgedDelivery = this.acknowledgePendingMessages();
       if (acknowledgedDelivery && this.queuedMessages.length === 0) {
-        await route.fulfill({
-          json: this.createContinuationResponse([]),
-          status: 200
-        });
+        await fulfillContinuation(route, this.createContinuationResponse([]));
         return;
       }
       await this.deliverContinuation(route, navigationGeneration);
@@ -355,7 +363,7 @@ export class NativeChatTransport implements ControlledChat {
     const messages = this.peekQueuedMessages();
     const response = this.createContinuationResponse(messages.map((message) => message.action));
     try {
-      await route.fulfill({ json: response, status: 200 });
+      await fulfillContinuation(route, response);
     } catch {
       return;
     }
@@ -367,7 +375,7 @@ export class NativeChatTransport implements ControlledChat {
 
   private async handleBootstrapContinuation(route: Route): Promise<void> {
     try {
-      const response = await route.fetch();
+      const response = await fetchContinuation(route);
       const body = asJsonObject(await response.json());
       if (!body || !getLiveChatContinuation(body)) {
         throw new Error('YouTube returned a live-chat response without continuation contents.');
@@ -385,7 +393,7 @@ export class NativeChatTransport implements ControlledChat {
       continuation.actions = [];
       continuation.continuations = [this.createTimedContinuation(IDLE_CONTINUATION_DELAY_MS)];
 
-      await route.fulfill({ response, json: bootstrapBody });
+      await fulfillContinuation(route, bootstrapBody, response);
     } catch (error) {
       const transportError = toError(error, 'Could not bootstrap the controlled chat transport.');
       this.rejectReady(transportError);
@@ -527,6 +535,36 @@ export class NativeChatTransport implements ControlledChat {
     return this.queuedMessages.slice(0, MAX_ACTIONS_PER_RESPONSE);
   }
 
+  private async waitForQueuedMessage(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.disposed && !this.queuedMessages.length && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+}
+
+function isStreamRequest(request: Request): boolean {
+  return new URL(request.url()).pathname === STREAM_LIVE_CHAT_PATH;
+}
+
+/** Playwright buffers whole responses, so read one poll instead of an open stream. */
+function fetchContinuation(route: Route): Promise<APIResponse> {
+  const url = new URL(route.request().url());
+  url.pathname = GET_LIVE_CHAT_PATH;
+  return route.fetch({ url: url.href });
+}
+
+/** Answers in the shape requested: one poll, or a stream that closes after one element. */
+async function fulfillContinuation(
+  route: Route,
+  body: JsonObject | null,
+  response?: APIResponse
+): Promise<void> {
+  await route.fulfill({
+    ...(response ? { response } : { status: 200 }),
+    json: isStreamRequest(route.request()) ? [body] : body
+  });
 }
 
 function getLiveChatContinuation(response: JsonObject): JsonObject | null {

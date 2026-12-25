@@ -4,7 +4,8 @@ import {
   inboxKeywordOverlapPreservesProfileMentionScenario,
   inboxOpensFromHeaderScenario,
   inboxRecordCreationAndJumpScenario,
-  inboxReplayPrefetchTimingScenario
+  inboxReplayPrefetchTimingScenario,
+  inboxStreamedChatScenario
 } from '../../scenarios/inbox';
 import {
   youtubeScenarioPairs as pair,
@@ -51,6 +52,12 @@ export const inboxScenarios: readonly YouTubeScenario[] = [
     run: inboxReplayPrefetchTimingScenario,
     on: [target.mockReplayLoggedIn],
     reason: 'Requires direct control of the deterministic replay feed and clock.'
+  },
+  {
+    title: 'Inbox saves messages while a chat stream is still open',
+    run: inboxStreamedChatScenario,
+    on: [target.mockLiveLoggedOut],
+    reason: 'Requires direct control of an unfinished chat response.'
   },
   {
     title: 'Inbox saves normalized Studio feed matches and jumps back to chat',

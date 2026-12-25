@@ -21,6 +21,7 @@ import type { BrowserScenario, ChatSurface } from './types';
 const INBOX_KEYWORD = 'browser-inbox-keyword';
 const PROFILE_MENTION_OVERLAP_KEYWORD = 'handlepart';
 const REPLAY_PREFETCH_KEYWORD = 'browser-replay-prefetch-keyword';
+const STREAMED_KEYWORD = 'browser-streamed-keyword';
 
 export const inboxOpensFromHeaderScenario: BrowserScenario = async ({ chat }) => {
   await openInboxPanel(chat);
@@ -205,6 +206,76 @@ export const inboxReplayPrefetchTimingScenario: BrowserScenario = async ({ chat,
       await setMockReplayPlayerProgress(chat, 10);
       await expect(record).toBeVisible({ timeout: 10_000 });
       await closeInboxPanel(chat);
+    });
+  });
+};
+
+export const inboxStreamedChatScenario: BrowserScenario = async ({ chat, context }) => {
+  if (!isMockPageSurface(chat)) {
+    throw new Error('inboxStreamedChatScenario requires the deterministic mock chat page.');
+  }
+
+  await withExtensionStorageSnapshot(context, 'local', async () => {
+    await withExtensionStorageValues(context, 'local', {
+      ytcqInboxKeywords: [STREAMED_KEYWORD]
+    }, async () => {
+      const page = await context.newPage();
+      try {
+        // Playwright can only fulfill whole bodies, so keep a stream open in the
+        // page. Like YouTube, open it before the Inbox content script starts.
+        await page.addInitScript(() => {
+          const streamPath = '/youtubei/v1/live_chat/get_live_interactivity';
+          const nativeFetch = window.fetch;
+          const encoder = new TextEncoder();
+          window.fetch = (input, init) => {
+            const url = input instanceof Request ? input.url : String(input);
+            if (!url.includes(streamPath)) return nativeFetch(input, init);
+            return Promise.resolve(new Response(new ReadableStream({
+              start(controller) {
+                Object.assign(window, {
+                  ytcqWriteFixtureStream: (text: string) => controller.enqueue(encoder.encode(text))
+                });
+              }
+            })));
+          };
+          document.addEventListener('DOMContentLoaded', () => void window.fetch(streamPath));
+        });
+        await page.goto(chat.url(), { waitUntil: 'domcontentloaded' });
+        await expect(page.locator('.ytcq-inbox-button')).toBeVisible({ timeout: 15_000 });
+
+        const response = JSON.stringify({
+          continuationContents: {
+            liveChatContinuation: {
+              actions: [{
+                addChatItemAction: {
+                  item: {
+                    liveChatTextMessageRenderer: {
+                      authorName: { simpleText: '@StreamedBrowserTest' },
+                      id: 'streamed-message',
+                      message: { runs: [{ text: `Streamed ${STREAMED_KEYWORD} message` }] }
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        });
+        const splitAt = Math.floor(response.length / 2);
+        for (const text of [`[${response.slice(0, splitAt)}`, response.slice(splitAt)]) {
+          await page.evaluate((chunk) => {
+            (window as typeof window & {
+              ytcqWriteFixtureStream: (_text: string) => void;
+            }).ytcqWriteFixtureStream(chunk);
+          }, text);
+        }
+
+        await openInboxPanel(page);
+        await expect(
+          page.locator('.ytcq-inbox-card .ytcq-inbox-message').filter({ hasText: STREAMED_KEYWORD })
+        ).toHaveCount(1);
+      } finally {
+        await page.close();
+      }
     });
   });
 };

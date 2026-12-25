@@ -4,6 +4,7 @@ import {
   YOUTUBE_CHAT_FEED_BATCH_EVENT,
   YOUTUBE_CHAT_FEED_CONTROL_EVENT
 } from '../../../src/youtube/chat-feed/protocol';
+import { isLiveChatContinuationPath } from '../../support/native-chat-transport';
 import type { BrowserScenario, ChatSurface } from '../types';
 
 const LITE_MODE_FALLBACK_EVENT = 'ytcq:lite-mode-fallback';
@@ -388,7 +389,7 @@ export function getLiteNetworkRequestDiagnostic(request: Request): LiteNetworkRe
     return null;
   }
   if (requestUrl.hostname !== 'www.youtube.com') return null;
-  if (requestUrl.pathname !== '/youtubei/v1/live_chat/get_live_chat') return null;
+  if (!isLiveChatContinuationPath(requestUrl.pathname)) return null;
   if (frameUrl.pathname !== '/live_chat') return null;
   return {
     at: Date.now(),
