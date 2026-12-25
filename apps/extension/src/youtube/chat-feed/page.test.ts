@@ -515,7 +515,7 @@ describe('YouTube chat feed page transport', () => {
       revision?: number;
       wrapper?: typeof window.fetch;
     };
-    expect(replacementState.revision).toBe(7);
+    expect(replacementState.revision).toBe(8);
     expect(replacementState.consumers).toBeInstanceOf(Set);
     expect(window.fetch).toBe(replacementState.wrapper);
     expect(window.fetch).not.toBe(legacyWrapper);
@@ -997,6 +997,97 @@ describe('YouTube chat feed page transport', () => {
     window.removeEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
   });
 
+  it('emits streamed live messages while YouTube keeps the response open', async () => {
+    vi.resetModules();
+    const batches: YouTubeChatFeedTransportBatch[] = [];
+    const listener = collectLiteChatBatches(batches);
+    window.addEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
+    const stream = streamedResponse();
+    window.fetch = vi.fn(() => Promise.resolve(stream.response)) as typeof window.fetch;
+    await import('./page');
+    dispatchLiteChatControl(true);
+    await window.fetch(streamEndpoint());
+
+    stream.write(`[${streamElement('first', 'First')}`);
+    await waitForLiteChatBatchCount(batches, 1);
+
+    // Split inside a multi-byte character, after text containing JSON syntax.
+    const text = 'Quote " brace } slash \\ 🎉';
+    const bytes = new TextEncoder().encode(
+      `,\r\n${streamElement('second', text)},\r\n${streamElement('third', 'Third')}`
+    );
+    const splitAt = bytes.indexOf(0xf0) + 2;
+    stream.write(bytes.slice(0, splitAt));
+    await flushAsyncWork();
+    expect(batches).toHaveLength(1);
+    stream.write(bytes.slice(splitAt));
+    await waitForLiteChatBatchCount(batches, 3);
+
+    expect(batches).toMatchObject([
+      { actions: [{ record: { id: 'first' } }], sequence: 1, source: 'live' },
+      { actions: [{ record: { id: 'second', plainText: text } }], sequence: 2, source: 'live' },
+      { actions: [{ record: { id: 'third' } }], sequence: 3, source: 'live' }
+    ]);
+    expect(batches.some((batch) => batch.startup || batch.snapshot || batch.fatalErrors)).toBe(false);
+
+    stream.abort();
+    await flushAsyncWork();
+    expect(batches).toHaveLength(3);
+    window.removeEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
+  });
+
+  it('treats only streamed messages received before startup as existing', async () => {
+    vi.resetModules();
+    const batches: YouTubeChatFeedTransportBatch[] = [];
+    const listener = collectLiteChatBatches(batches);
+    window.addEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
+    const stream = streamedResponse();
+    window.fetch = vi.fn(() => Promise.resolve(stream.response)) as typeof window.fetch;
+    await import('./page');
+    await window.fetch(streamEndpoint());
+
+    stream.write(`[${streamElement('before-startup', 'Before')}`);
+    await flushAsyncWork();
+    dispatchLiteChatControl(true);
+    await waitForLiteChatBatchCount(batches, 1);
+    stream.write(`,${streamElement('after-startup', 'After')}`);
+    await waitForLiteChatBatchCount(batches, 2);
+
+    expect(batches[0]).toMatchObject({
+      actions: [{ record: { id: 'before-startup' } }],
+      startup: true
+    });
+    expect(batches[1]).toMatchObject({ actions: [{ record: { id: 'after-startup' } }] });
+    expect(batches[1].startup).toBeUndefined();
+    window.removeEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
+  });
+
+  it('joins a stream that opened before any consumer was enabled', async () => {
+    vi.resetModules();
+    const batches: YouTubeChatFeedTransportBatch[] = [];
+    const listener = collectLiteChatBatches(batches);
+    window.addEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
+    const stream = streamedResponse();
+    window.fetch = vi.fn(() => Promise.resolve(stream.response)) as typeof window.fetch;
+    await import('./page');
+    // Lite mode reports that it is off before Inbox and message records start.
+    dispatchLiteChatControl(false);
+    await window.fetch(streamEndpoint());
+    stream.write(`[${streamElement('unused', 'Unused')}`);
+    await flushAsyncWork();
+
+    dispatchLiteChatControl(true);
+    stream.write(`,${streamElement('joined', 'Joined')}`);
+    await waitForLiteChatBatchCount(batches, 1);
+
+    expect(batches[0]).toMatchObject({
+      actions: [{ record: { id: 'joined' } }],
+      source: 'live'
+    });
+    expect(batches[0].startup).toBeUndefined();
+    window.removeEventListener(YOUTUBE_CHAT_FEED_BATCH_EVENT, listener);
+  });
+
   it('emits unsupported feed rows as non-fatal compatibility metadata', async () => {
     vi.resetModules();
     const batches: YouTubeChatFeedTransportBatch[] = [];
@@ -1337,6 +1428,32 @@ function jsonResponse(value: unknown): Response {
     headers: { 'content-type': 'application/json' },
     status: 200
   });
+}
+
+function streamEndpoint(): string {
+  return 'https://www.youtube.com/youtubei/v1/live_chat/get_live_interactivity?prettyPrint=false';
+}
+
+function streamElement(id: string, text: string): string {
+  return JSON.stringify({
+    continuationContents: { liveChatContinuation: { actions: [textAction(id, text)] } }
+  });
+}
+
+function streamedResponse() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(value) {
+      controller = value;
+    }
+  }));
+  return {
+    abort: () => controller.error(new DOMException('Aborted', 'AbortError')),
+    response,
+    write: (value: string | Uint8Array) => controller.enqueue(
+      typeof value === 'string' ? new TextEncoder().encode(value) : value
+    )
+  };
 }
 
 function replayEndpoint(): string {

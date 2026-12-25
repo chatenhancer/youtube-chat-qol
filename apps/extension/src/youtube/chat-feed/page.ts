@@ -39,11 +39,14 @@ import {
   type YouTubeChatContextMenuPageBridge
 } from './page-context-menu';
 import { isYouTubeChatFeedPath } from './pages';
+import { readYouTubeChatFeedStream } from './stream-responses';
 import { watchContentStylesheet } from './content-lifetime';
 
 const YOUTUBE_CHAT_FEED_TRANSPORT_STATE_KEY = Symbol.for('ytcq:lite-chat-transport:v1');
 // Long-lived tabs replace an older adapter when its control behavior changes.
-const YOUTUBE_CHAT_FEED_TRANSPORT_REVISION = 7 as const;
+const YOUTUBE_CHAT_FEED_TRANSPORT_REVISION = 8 as const;
+// YouTube replaces live polling with this long-lived request for some viewers.
+const YOUTUBE_CHAT_FEED_STREAM_PATH = '/youtubei/v1/live_chat/get_live_interactivity';
 
 interface PendingChatFeedResponse {
   receivedAt: number;
@@ -88,7 +91,9 @@ function startYouTubeChatFeedTransport(): void {
     init?: RequestInit
   ): Promise<Response> {
     if (!state.enabled && state.controlResolved) {
-      return Reflect.apply(originalFetch, this, [input, init]) as Promise<Response>;
+      const unusedResponse = Reflect.apply(originalFetch, this, [input, init]) as Promise<Response>;
+      watchYouTubeChatFeedStream(state, unusedResponse, input);
+      return unusedResponse;
     }
     let requestUrl = '';
     let requestedSource: Exclude<YouTubeChatFeedBatchSource, 'initial'> | null = null;
@@ -104,6 +109,7 @@ function startYouTubeChatFeedTransport(): void {
       ? cloneYouTubeChatFeedReplayRequest(input)
       : null;
     const responsePromise = Reflect.apply(originalFetch, this, [input, init]) as Promise<Response>;
+    watchYouTubeChatFeedStream(state, responsePromise, input);
 
     const requestedUrl = requestUrl || getFetchInputUrl(input);
     const sourceFromRequest = requestedSource || getYouTubeChatFeedResponseSource(requestedUrl);
@@ -137,26 +143,11 @@ function startYouTubeChatFeedTransport(): void {
         }
         return response;
       }
-      const receivedAt = Date.now();
-      const replayRequestContext = source === 'replay' ? replayRequest : undefined;
-      if (!state.enabled) {
-        state.pendingStartupResponses.push({
-          receivedAt,
-          ...(replayRequestContext ? { replayRequest: replayRequestContext } : {}),
-          response: clone,
-          source
-        });
-        return response;
-      }
-      const generation = requestGeneration ?? state.generation;
-      if (generation !== state.generation) return response;
-      void queueYouTubeChatFeedResponse(
+      acceptYouTubeChatFeedResponse(
         state,
         clone,
         source,
-        generation,
-        receivedAt,
-        replayRequestContext
+        source === 'replay' ? replayRequest : undefined
       );
       return response;
     }).catch(() => undefined);
@@ -198,6 +189,57 @@ function startYouTubeChatFeedTransport(): void {
       })
     }));
   }
+}
+
+/**
+ * Watches streams even while no consumer is enabled. One can stay open for
+ * about 30 seconds, so consumers that start meanwhile must be able to join it.
+ */
+function watchYouTubeChatFeedStream(
+  state: ChatFeedTransportState,
+  responsePromise: Promise<Response>,
+  input: RequestInfo | URL
+): void {
+  void responsePromise.then((response) => {
+    if (!isYouTubeChatFeedStreamUrl(response.url || getFetchInputUrl(input))) return;
+    const clone = response.clone();
+    if (!response.ok) {
+      acceptYouTubeChatFeedResponse(state, clone, 'live');
+      return;
+    }
+    // Each element is a complete poll-shaped response. Accept it on arrival so
+    // only elements received before startup count as existing history.
+    return readYouTubeChatFeedStream(clone, (body) => {
+      acceptYouTubeChatFeedResponse(state, new Response(body), 'live');
+    });
+  }).catch(() => undefined);
+}
+
+function acceptYouTubeChatFeedResponse(
+  state: ChatFeedTransportState,
+  response: Response,
+  source: Exclude<YouTubeChatFeedBatchSource, 'initial'>,
+  replayRequest?: YouTubeChatFeedReplayRequest
+): void {
+  if (!state.enabled && state.controlResolved) return;
+  const receivedAt = Date.now();
+  if (!state.enabled) {
+    state.pendingStartupResponses.push({
+      receivedAt,
+      ...(replayRequest ? { replayRequest } : {}),
+      response,
+      source
+    });
+    return;
+  }
+  void queueYouTubeChatFeedResponse(
+    state,
+    response,
+    source,
+    state.generation,
+    receivedAt,
+    replayRequest
+  );
 }
 
 function handleYouTubeChatFeedControl(event: Event, state: ChatFeedTransportState): void {
@@ -514,12 +556,21 @@ function getYouTubeChatFeedResponseSource(
   } catch {
     return null;
   }
-  if (!['www.youtube.com', 'studio.youtube.com'].includes(url.hostname)) return null;
+  if (!isYouTubeChatFeedHostname(url.hostname)) return null;
 
   if (url.pathname === '/youtubei/v1/live_chat/get_live_chat') return 'live';
   if (url.pathname === '/youtubei/v1/live_chat/get_live_chat_replay') return 'replay';
   if (url.pathname === '/youtubei/v1/live_chat/send_message') return 'send';
   return null;
+}
+
+function isYouTubeChatFeedStreamUrl(value: string): boolean {
+  const url = new URL(value, window.location.href);
+  return isYouTubeChatFeedHostname(url.hostname) && url.pathname === YOUTUBE_CHAT_FEED_STREAM_PATH;
+}
+
+function isYouTubeChatFeedHostname(hostname: string): boolean {
+  return hostname === 'www.youtube.com' || hostname === 'studio.youtube.com';
 }
 
 function isChatFeedTransportState(value: unknown): value is ChatFeedTransportState {
