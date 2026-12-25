@@ -32,6 +32,7 @@ import {
   walkthroughLocaleMatches,
   withWalkthroughYouTubePreference
 } from './walkthrough-locales.ts';
+import { installWalkthroughChatFilter } from './walkthrough-chat-filter.ts';
 import {
   configureWalkthroughProfileLocale,
   getWalkthroughProfilePath
@@ -972,33 +973,7 @@ async function seedWalkthroughExtensionState(context, activeSourceUrl) {
 }
 
 async function installDemoAssetRoutes(context) {
-  // Hiding native rows does not stop keyword matches from reaching the Inbox.
-  // Remove startup history before YouTube or the extension can consume it.
-  await context.addInitScript(() => {
-    if (window.location.pathname !== '/live_chat') return;
-    Object.defineProperty(window, 'ytInitialData', {
-      configurable: true,
-      set(data) {
-        const chat = data?.continuationContents?.liveChatContinuation || data?.contents?.liveChatRenderer;
-        if (chat) chat.actions = [];
-        Object.defineProperty(window, 'ytInitialData', { configurable: true, writable: true, value: data });
-      }
-    });
-  });
-  // Keep native response metadata while excluding subsequent real arrivals.
-  await context.route('**/youtubei/v1/live_chat/get_live_chat?*', async (route) => {
-    try {
-      const response = await route.fetch();
-      const body = await response.json();
-      const continuation = body.continuationContents?.liveChatContinuation;
-      if (!continuation) throw new Error('Missing live-chat continuation in walkthrough capture.');
-      continuation.actions = [];
-      await route.fulfill({ response, json: body });
-    } catch {
-      // Navigation or shutdown can interrupt a response; never pass it through.
-      await route.abort('failed').catch(() => undefined);
-    }
-  });
+  await installWalkthroughChatFilter(context);
   await context.route(demoLuciaAvatarUrl, async (route) => {
     await route.fulfill({
       body: createDemoAvatarSvg('@LuciaLive'),
